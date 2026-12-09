@@ -46,7 +46,7 @@ on:  # yamllint disable-line rule:truthy
         description: 'Why, for the pull request description (optional)'
         required: false
       jira_ticket:
-        description: 'Jira ticket for the pull request title, e.g. TT-19192 (optional)'
+        description: 'Jira ticket, e.g. TT-19192 (optional): names the branch (TT-19192-rollback-<branch>) and starts the PR title'
         required: false
       notify_slack:
         description: 'Send Slack notification when complete (never on a dry run)'
@@ -190,8 +190,21 @@ jobs:
         env:
           BRANCH: ${{ inputs.branch }}
           RUN_ID: ${{ github.run_id }}
+          JIRA_TICKET: ${{ inputs.jira_ticket }}
         run: |
-          ROLLBACK_BRANCH="rollback/$BRANCH/run-$RUN_ID"
+          # With a ticket, the branch is named the way Tyk names branches,
+          # ticket first: TT-19192-rollback-release-5.17.0. A second rollback
+          # under the same ticket gets the run id added rather than reusing,
+          # or colliding with, the first one's branch. Without a ticket:
+          # rollback/<branch>/run-<id>.
+          if [ -n "$JIRA_TICKET" ]; then
+            ROLLBACK_BRANCH="$JIRA_TICKET-rollback-$BRANCH"
+            if git ls-remote --exit-code --heads origin "$ROLLBACK_BRANCH" >/dev/null; then
+              ROLLBACK_BRANCH="$ROLLBACK_BRANCH-run-$RUN_ID"
+            fi
+          else
+            ROLLBACK_BRANCH="rollback/$BRANCH/run-$RUN_ID"
+          fi
           git switch -c "$ROLLBACK_BRANCH"
 
           while read -r _ SHA LABEL; do
