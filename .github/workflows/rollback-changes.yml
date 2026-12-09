@@ -2,11 +2,15 @@
 ---
 name: Rollback Changes
 
-run-name: 'Rolling back ${{ inputs.changes }} on ${{ inputs.repository }}@${{ inputs.branch }} by ${{ github.actor }}'
+run-name: "${{ inputs.dry_run && '[dry run] ' || '' }}Rolling back ${{ inputs.changes }} on ${{ inputs.repository }}@${{ inputs.branch }} by ${{ github.actor }}"
 
 # This workflow rolls back merged pull requests or commits from a branch by
 # opening a pull request that reverts them. Nothing is pushed to the branch
 # itself: the rollback lands only when its pull request is reviewed and merged.
+#
+# With dry_run, every check and every revert still runs, so the run shows what
+# would be rolled back and whether it applies cleanly; then it stops: nothing
+# is pushed, no pull request is opened and nothing is posted to Slack.
 
 on:  # yamllint disable-line rule:truthy
   workflow_dispatch:
@@ -45,7 +49,11 @@ on:  # yamllint disable-line rule:truthy
         description: 'Jira ticket for the pull request title, e.g. TT-19192 (optional)'
         required: false
       notify_slack:
-        description: 'Send Slack notification when complete'
+        description: 'Send Slack notification when complete (never on a dry run)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Dry run: check and revert in the runner, show the pull request it would open; push nothing'
         type: boolean
         default: false
 
@@ -209,20 +217,14 @@ jobs:
 
           echo "rollback_branch=$ROLLBACK_BRANCH" >> "$GITHUB_OUTPUT"
 
-      - name: Open the pull request
-        id: pr
+      - name: Write the pull request
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          REPO: TykTechnologies/${{ inputs.repository }}
           BRANCH: ${{ inputs.branch }}
-          ROLLBACK_BRANCH: ${{ steps.revert-commits.outputs.rollback_branch }}
           REASON: ${{ inputs.reason }}
           JIRA_TICKET: ${{ inputs.jira_ticket }}
           ACTOR: ${{ github.actor }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git push origin "$ROLLBACK_BRANCH"
-
           ITEMS=$(cut -d' ' -f3- commits.txt | paste -sd ',' - | sed 's/,/, /g')
           if [ "$(wc -l < commits.txt)" -eq 1 ]; then
             TITLE="Roll back $ITEMS"
@@ -232,6 +234,7 @@ jobs:
           if [ -n "$JIRA_TICKET" ]; then
             TITLE="[$JIRA_TICKET] $TITLE"
           fi
+          printf '%s\n' "$TITLE" > title.txt
 
           {
             echo "Rolls back on \`$BRANCH\`:"
@@ -247,10 +250,46 @@ jobs:
             echo "Requested by @$ACTOR from $RUN_URL"
           } > body.md
 
+      - name: Show what a real run would open
+        if: ${{ inputs.dry_run }}
+        env:
+          BRANCH: ${{ inputs.branch }}
+          ROLLBACK_BRANCH: ${{ steps.revert-commits.outputs.rollback_branch }}
+        run: |
+          {
+            echo "## Dry run: nothing pushed, no pull request opened"
+            echo ""
+            echo "Every change was found on \`$BRANCH\` and reverts cleanly. A real run would push"
+            echo "\`$ROLLBACK_BRANCH\` and open this pull request into \`$BRANCH\`:"
+            echo ""
+            echo "### $(cat title.txt)"
+            echo ""
+            cat body.md
+            echo ""
+            echo "<details><summary>The diff it would propose</summary>"
+            echo ""
+            echo '```diff'
+            git diff --stat "origin/$BRANCH...HEAD"
+            echo ""
+            git diff "origin/$BRANCH...HEAD" | head -c 60000
+            echo '```'
+            echo "</details>"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Open the pull request
+        id: pr
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+          ROLLBACK_BRANCH: ${{ steps.revert-commits.outputs.rollback_branch }}
+        run: |
+          git push origin "$ROLLBACK_BRANCH"
+
           PR_URL=$(gh pr create --repo "$REPO" --base "$BRANCH" --head "$ROLLBACK_BRANCH" \
-            --title "$TITLE" --body-file body.md)
+            --title "$(cat title.txt)" --body-file body.md)
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
-          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
           {
             echo "## Rollback pull request opened"
@@ -261,7 +300,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Send Slack notification
-        if: ${{ always() && inputs.notify_slack }}
+        if: ${{ always() && inputs.notify_slack && !inputs.dry_run }}
         uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001  # v1.25.0
         with:
           channel-id: '#team-ext-engineering-pr-notifications'
