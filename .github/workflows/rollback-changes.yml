@@ -1,0 +1,277 @@
+# yamllint disable rule:line-length
+---
+name: Rollback Changes
+
+run-name: 'Rolling back ${{ inputs.changes }} on ${{ inputs.repository }}@${{ inputs.branch }} by ${{ github.actor }}'
+
+# This workflow rolls back merged pull requests or commits from a branch by
+# opening a pull request that reverts them. Nothing is pushed to the branch
+# itself: the rollback lands only when its pull request is reviewed and merged.
+
+on:  # yamllint disable-line rule:truthy
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Repository to roll back on'
+        required: true
+        type: choice
+        options:
+          - tyk
+          - tyk-analytics
+          - tyk-analytics-ui
+          - tyk-sink
+          - tyk-pump
+          - portal
+          - tyk-operator-internal
+          - tyk-sync-internal
+          - tyk-charts
+          - tyk-identity-broker
+          - governance-poc
+          - nark
+          - ara
+          - tyk-ara-ui
+          - tyk-ara-billing-ui
+          - ara-helm-chart
+      branch:
+        description: 'Branch to roll back on, e.g. release-5.17.0 (the pull request targets it)'
+        required: true
+      changes:
+        description: 'What to roll back: merged PR numbers and/or commit SHAs, space separated, e.g. "7412 7420" or "#7412 3f2a9c1"'
+        required: true
+      reason:
+        description: 'Why, for the pull request description (optional)'
+        required: false
+      jira_ticket:
+        description: 'Jira ticket for the pull request title, e.g. TT-19192 (optional)'
+        required: false
+      notify_slack:
+        description: 'Send Slack notification when complete'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: Open a rollback pull request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          BRANCH: ${{ inputs.branch }}
+          CHANGES: ${{ inputs.changes }}
+          JIRA_TICKET: ${{ inputs.jira_ticket }}
+        run: |
+          if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::Not a valid branch name: $BRANCH"
+            exit 1
+          fi
+          for item in $CHANGES; do
+            item="${item#\#}"
+            if ! [[ "$item" =~ ^[0-9]{1,6}$ || "$item" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              echo "::error::Not a pull request number or commit SHA: $item"
+              exit 1
+            fi
+          done
+          if [ -z "${CHANGES// /}" ]; then
+            echo "::error::Nothing to roll back"
+            exit 1
+          fi
+          if [ -n "$JIRA_TICKET" ] && ! [[ "$JIRA_TICKET" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
+            echo "::error::Not a Jira ticket: $JIRA_TICKET"
+            exit 1
+          fi
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PROBE_APP_ID }}
+          private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
+          owner: TykTechnologies
+          repositories: ${{ inputs.repository }}
+
+      - name: Checkout the branch to roll back on
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          repository: TykTechnologies/${{ inputs.repository }}
+          ref: ${{ inputs.branch }}
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Configure git as the app
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          APP_USER_ID=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+      - name: Resolve what to roll back
+        id: resolve
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+          CHANGES: ${{ inputs.changes }}
+        run: |
+          # Each line of commits.txt: <commits under it> <sha> <label>
+          : > commits.txt
+          FAILED=()
+
+          for item in $CHANGES; do
+            item="${item#\#}"
+            if [[ "$item" =~ ^[0-9]{1,6}$ ]]; then
+              PR_JSON=$(gh api "repos/$REPO/pulls/$item" 2>&1) || {
+                FAILED+=("#$item: no such pull request in $REPO")
+                continue
+              }
+              if [ "$(jq -r .merged <<<"$PR_JSON")" != "true" ]; then
+                FAILED+=("#$item: not merged, nothing to roll back")
+                continue
+              fi
+              SHA=$(jq -r .merge_commit_sha <<<"$PR_JSON")
+              PR_COMMITS=$(jq -r .commits <<<"$PR_JSON")
+              PARENTS=$(git rev-list --parents -n 1 "$SHA" 2>/dev/null | wc -w)
+              # A rebase merge puts every commit of the pull request on the
+              # branch, and merge_commit_sha is only the last of them:
+              # reverting it alone would roll back half of it. A squash merge's
+              # subject ends in "(#N)"; when it doesn't and the pull request
+              # had several commits, refuse and ask for the SHAs.
+              if [ "$PARENTS" -eq 2 ] && [ "$PR_COMMITS" -gt 1 ] && \
+                 ! git log -1 --format=%s "$SHA" | grep -q "(#$item)\$"; then
+                FAILED+=("#$item: looks rebase-merged ($PR_COMMITS commits); give the commit SHAs instead")
+                continue
+              fi
+              LABEL="#$item $(jq -r .title <<<"$PR_JSON")"
+            else
+              SHA=$(git rev-parse --verify --quiet "$item^{commit}") || {
+                FAILED+=("$item: no such commit in $REPO")
+                continue
+              }
+              LABEL="$(git log -1 --format='%h %s' "$SHA")"
+            fi
+
+            if ! git merge-base --is-ancestor "$SHA" "origin/$BRANCH"; then
+              FAILED+=("$item: $(git rev-parse --short "$SHA") is not on $BRANCH (if it was cherry-picked, give the SHA of the cherry-pick)")
+              continue
+            fi
+            if grep -q " $SHA " commits.txt; then
+              continue
+            fi
+            echo "$(git rev-list --count "$SHA") $SHA $LABEL" >> commits.txt
+          done
+
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            {
+              echo "## Nothing rolled back"
+              echo ""
+              printf -- '- %s\n' "${FAILED[@]}"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # Newest first, so later changes come off before the ones under them.
+          sort -rn commits.txt -o commits.txt
+          cat commits.txt
+
+      - name: Revert the changes
+        id: revert-commits
+        env:
+          BRANCH: ${{ inputs.branch }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          ROLLBACK_BRANCH="rollback/$BRANCH/run-$RUN_ID"
+          git switch -c "$ROLLBACK_BRANCH"
+
+          while read -r _ SHA LABEL; do
+            MAINLINE=()
+            if [ "$(git rev-list --parents -n 1 "$SHA" | wc -w)" -gt 2 ]; then
+              MAINLINE=(-m 1)
+            fi
+            if ! git revert --no-edit "${MAINLINE[@]}" "$SHA"; then
+              {
+                echo "## Rollback conflicts"
+                echo ""
+                echo "Reverting \`$LABEL\` on \`$BRANCH\` does not apply cleanly:"
+                echo ""
+                echo '```'
+                git status --short
+                echo '```'
+                echo ""
+                echo "Nothing was pushed. Roll it back by hand, or roll back the changes that came after it too."
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          done < commits.txt
+
+          echo "rollback_branch=$ROLLBACK_BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Open the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+          ROLLBACK_BRANCH: ${{ steps.revert-commits.outputs.rollback_branch }}
+          REASON: ${{ inputs.reason }}
+          JIRA_TICKET: ${{ inputs.jira_ticket }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          git push origin "$ROLLBACK_BRANCH"
+
+          ITEMS=$(cut -d' ' -f3- commits.txt | paste -sd ',' - | sed 's/,/, /g')
+          if [ "$(wc -l < commits.txt)" -eq 1 ]; then
+            TITLE="Roll back $ITEMS"
+          else
+            TITLE="Roll back $(wc -l < commits.txt | tr -d ' ') changes on $BRANCH"
+          fi
+          if [ -n "$JIRA_TICKET" ]; then
+            TITLE="[$JIRA_TICKET] $TITLE"
+          fi
+
+          {
+            echo "Rolls back on \`$BRANCH\`:"
+            echo ""
+            while read -r _ SHA LABEL; do
+              echo "- $LABEL ($SHA)"
+            done < commits.txt
+            echo ""
+            if [ -n "$REASON" ]; then
+              echo "**Why:** $REASON"
+              echo ""
+            fi
+            echo "Requested by @$ACTOR from $RUN_URL"
+          } > body.md
+
+          PR_URL=$(gh pr create --repo "$REPO" --base "$BRANCH" --head "$ROLLBACK_BRANCH" \
+            --title "$TITLE" --body-file body.md)
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Rollback pull request opened"
+            echo ""
+            echo "$PR_URL"
+            echo ""
+            cat body.md
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Send Slack notification
+        if: ${{ always() && inputs.notify_slack }}
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001  # v1.25.0
+        with:
+          channel-id: '#team-ext-engineering-pr-notifications'
+          slack-message: |
+            *Roll back: ${{ steps.pr.outputs.pr_url && 'pull request opened' || 'failed' }}*
+
+            `${{ inputs.changes }}` from `${{ inputs.repository }}@${{ inputs.branch }}`
+            ${{ steps.pr.outputs.pr_url }}
+
+            Triggered by: ${{ github.actor }}
+            Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.UI_SLACK_AUTH_TOKEN }}
