@@ -141,7 +141,10 @@ jobs:
           fi
 
       # The same GitHub App as the other release workflows here, with its
-      # token limited to the one repository being rolled back.
+      # token limited to the one repository being rolled back and to what a
+      # rollback needs: contents to clone and push the branch, pull requests
+      # to read the one being rolled back and open the new one. (Metadata,
+      # read by the visibility check, comes with every app token.)
       - name: Generate GitHub App token
         id: app-token
         uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
@@ -150,6 +153,8 @@ jobs:
           private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
           owner: TykTechnologies
           repositories: ${{ inputs.repository }}
+          permission-contents: write
+          permission-pull-requests: write
 
       # Decides, once, what every later step may print. The other steps read
       # this output and never decide for themselves.
@@ -376,6 +381,20 @@ jobs:
             } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           done < commits.txt
+
+          # The token can't change workflow files (it has no workflows
+          # permission), so GitHub would refuse the push. Say so now, the same
+          # in a dry run, rather than fail at the push.
+          if ! git diff --quiet "origin/$BRANCH" HEAD -- .github/workflows; then
+            {
+              echo "## Rollback changes workflow files"
+              echo ""
+              echo "This rollback changes files under \`.github/workflows\` on \`$BRANCH\`, which this workflow's token is not allowed to push."
+              echo ""
+              echo "Nothing was pushed. Roll it back by hand."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
           echo "rollback_branch=$ROLLBACK_BRANCH" >> "$GITHUB_OUTPUT"
 
