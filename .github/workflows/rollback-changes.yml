@@ -1,0 +1,531 @@
+# yamllint disable rule:line-length
+---
+# Rollback Changes
+#
+# Rolls back merged pull requests or commits on a branch by opening a pull
+# request that reverts them. The workflow never pushes to the branch itself:
+# the rollback lands only when its pull request is reviewed and merged, so the
+# branch's own rules (required checks, reviews) apply to it like to any change.
+#
+# The run, in order:
+#   1. check the inputs (before anything is read or cloned)
+#   2. get a GitHub App token scoped to the one target repository
+#   3. find out whether that repository is private (see "Visibility" below)
+#   4. clone the branch to roll back on
+#   5. resolve each requested change to the commit to revert, and check it is
+#      merged and on the branch; any problem stops the run before step 6
+#   6. revert the commits, newest first, on a new branch; a conflict stops it
+#   7. write the pull request's title and description
+#   8. dry run: show what a real run would open, and stop
+#      real run: push the new branch and open the pull request
+#   9. optionally post to Slack (never on a dry run)
+#
+# Dry run: steps 1 to 7 run exactly as in a real run, so a dry run proves the
+# changes resolve and revert cleanly. Then nothing is pushed, no pull request
+# is opened and nothing is posted.
+#
+# Visibility: this repository is public, so its run logs and job summaries
+# are readable by anyone, while many of the repositories it can roll back are
+# private. For a private repository (or one whose visibility can't be read),
+# nothing from that repository reaches the log or the summary: no pull request
+# titles, commit subjects, file paths, diffs, conflict listings or reason. Only
+# counts, pass or fail, branch names and the pull request's URL are shown (the
+# URL needs access to the repository to open). The inputs themselves are typed
+# by whoever starts the run and appear in the run name either way.
+#
+# Inputs reach the scripts through env: (or, for the free-text reason, through
+# the event file), never through ${{ }} inside run:, so no input can inject
+# shell. The free-text reason is kept out of env: as well, because GitHub
+# prints each step's env: in the log.
+
+name: Rollback Changes
+
+# Shown in the Actions list. A dry run is marked so it can't be mistaken for a
+# real one. This is set before any step runs, so it can't depend on the
+# repository's visibility: it holds only what was typed.
+run-name: "${{ inputs.dry_run && '[dry run] ' || '' }}Rolling back ${{ inputs.changes }} on ${{ inputs.repository }}@${{ inputs.branch }} by ${{ github.actor }}"
+
+on:  # yamllint disable-line rule:truthy
+  workflow_dispatch:
+    inputs:
+      # One repository per run: a pull request number means something
+      # different in each repository, and each repository gets its own
+      # rollback pull request.
+      repository:
+        description: 'Repository to roll back on'
+        required: true
+        type: choice
+        options:
+          - tyk
+          - tyk-analytics
+          - tyk-analytics-ui
+          - tyk-sink
+          - tyk-pump
+          - portal
+          - tyk-operator-internal
+          - tyk-sync-internal
+          - tyk-charts
+          - tyk-identity-broker
+          - governance-poc
+          - nark
+          - ara
+          - tyk-ara-ui
+          - tyk-ara-billing-ui
+          - ara-helm-chart
+      branch:
+        description: 'Branch to roll back on, e.g. release-5.17.0 (the pull request targets it)'
+        required: true
+      # Pull request numbers (with or without #) and commit SHAs can be mixed.
+      # A pull request is resolved to the commit its merge put on the branch.
+      changes:
+        description: 'What to roll back: merged PR numbers and/or commit SHAs, space separated, e.g. "7412 7420" or "#7412 3f2a9c1"'
+        required: true
+      reason:
+        description: 'Why, for the pull request description (optional)'
+        required: false
+      jira_ticket:
+        description: 'Jira ticket, e.g. TT-12345 (optional): names the branch (TT-12345-rollback-<branch>) and starts the PR title'
+        required: false
+      notify_slack:
+        description: 'Send Slack notification when complete (never on a dry run)'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Dry run: check and revert in the runner, show the pull request it would open; push nothing'
+        type: boolean
+        default: false
+
+# The workflow's own token only needs to read this repository. Everything done
+# in the target repository (read, push, open the pull request) uses the app
+# token from the step below.
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: Open a rollback pull request
+    runs-on: ubuntu-latest
+    steps:
+      # Refuse malformed input before anything is read or cloned, so a typo
+      # fails in a second with a clear message.
+      - name: Validate inputs
+        env:
+          BRANCH: ${{ inputs.branch }}
+          CHANGES: ${{ inputs.changes }}
+          JIRA_TICKET: ${{ inputs.jira_ticket }}
+        run: |
+          # A name git accepts as a branch (no spaces, no "..", and so on).
+          if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+            echo "::error::Not a valid branch name: $BRANCH"
+            exit 1
+          fi
+          # Each word is a pull request number (up to 6 digits, an optional
+          # leading #) or a commit SHA (7 to 40 hex characters). The same two
+          # patterns decide, in the resolve step, which one a word is.
+          for item in $CHANGES; do
+            item="${item#\#}"
+            if ! [[ "$item" =~ ^[0-9]{1,6}$ || "$item" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              echo "::error::Not a pull request number or commit SHA: $item"
+              exit 1
+            fi
+          done
+          # Only spaces counts as nothing.
+          if [ -z "${CHANGES// /}" ]; then
+            echo "::error::Nothing to roll back"
+            exit 1
+          fi
+          # The ticket ends up in a branch name and a title: a Jira key only.
+          if [ -n "$JIRA_TICKET" ] && ! [[ "$JIRA_TICKET" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
+            echo "::error::Not a Jira ticket: $JIRA_TICKET"
+            exit 1
+          fi
+
+      # The same GitHub App as the other release workflows here, with its
+      # token limited to the one repository being rolled back and to what a
+      # rollback needs: contents to clone and push the branch, pull requests
+      # to read the one being rolled back and open the new one. (Metadata,
+      # read by the visibility check, comes with every app token.)
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
+        with:
+          app-id: ${{ secrets.PROBE_APP_ID }}
+          private-key: ${{ secrets.PROBE_APP_PRIVATE_KEY }}
+          owner: TykTechnologies
+          repositories: ${{ inputs.repository }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Decides, once, what every later step may print. The other steps read
+      # this output and never decide for themselves.
+      - name: Check whether the repository is private
+        id: visibility
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+        run: |
+          # Fail closed: anything but a clear "false" (an API error, an empty
+          # answer) counts as private, so a lookup that goes wrong hides
+          # details rather than showing them.
+          if [ "$(gh api "repos/$REPO" --jq .private 2>/dev/null)" = "false" ]; then
+            echo "private=false" >> "$GITHUB_OUTPUT"
+            echo "$REPO is public: details are shown"
+          else
+            echo "private=true" >> "$GITHUB_OUTPUT"
+            echo "$REPO is private (or its visibility could not be read): details are not shown"
+          fi
+
+      # Not actions/checkout: with full history it fetches every branch and
+      # tag and lists their names in the log. Only the branch to roll back on
+      # is cloned (its whole history, which the checks below need), quietly.
+      # The token goes in a header, as actions/checkout does, never the URL.
+      - name: Clone the branch to roll back on
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          # GitHub masks the token itself, but not values made from it: mask
+          # the base64 form too, in case anything ever prints the header.
+          BASIC=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$BASIC"
+          AUTH="AUTHORIZATION: basic $BASIC"
+          # No tags and one branch: nothing else of the repository is fetched,
+          # so no other ref name can appear in the log.
+          git -c "http.https://github.com/.extraheader=$AUTH" clone --quiet --no-tags \
+            --single-branch --branch "$BRANCH" "https://github.com/$REPO.git" target
+          # Kept in the clone's own config, so the later ls-remote and push
+          # authenticate the same way. The clone is gone when the job ends.
+          git -C target config --local "http.https://github.com/.extraheader" "$AUTH"
+          echo "cloned $BRANCH ($(git -C target rev-list --count HEAD) commits)"
+
+      # The revert commits are made by the app's bot account, so they show up
+      # as the app's on GitHub, like its other commits.
+      - name: Configure git as the app
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        working-directory: target
+        run: |
+          # GitHub links a commit to a bot through <id>+<slug>[bot]@users.noreply.github.com.
+          APP_USER_ID=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+
+      # Turns each requested change into the one commit to revert, and checks
+      # it can be reverted here. Every problem is collected first and reported
+      # together, so one run shows everything that has to be fixed in the input.
+      - name: Resolve what to roll back
+        id: resolve
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+          CHANGES: ${{ inputs.changes }}
+          PRIVATE: ${{ steps.visibility.outputs.private }}
+        working-directory: target
+        run: |
+          # Each line of commits.txt: <commits under it> <sha> <label>
+          #   commits under it  how deep in the history it is, for sorting
+          #   sha               the commit to revert
+          #   label             "#123 <PR title>" or "<short sha> <subject>":
+          #                     what the pull request description lists
+          : > commits.txt
+          FAILED=()
+
+          for item in $CHANGES; do
+            item="${item#\#}"
+            if [[ "$item" =~ ^[0-9]{1,6}$ ]]; then
+              # A pull request: it has to be merged, and what is reverted is
+              # the commit its merge put on the branch.
+              PR_JSON=$(gh api "repos/$REPO/pulls/$item" 2>&1) || {
+                FAILED+=("#$item: no such pull request in $REPO")
+                continue
+              }
+              if [ "$(jq -r .merged <<<"$PR_JSON")" != "true" ]; then
+                FAILED+=("#$item: not merged, nothing to roll back")
+                continue
+              fi
+              SHA=$(jq -r .merge_commit_sha <<<"$PR_JSON")
+              PR_COMMITS=$(jq -r .commits <<<"$PR_JSON")
+              # Words in "rev-list --parents": the commit, then its parents.
+              # 2 means one parent (squash or rebase), 3 a merge commit. 0
+              # when the commit isn't in this clone; the ancestry check below
+              # then reports it.
+              PARENTS=$(git rev-list --parents -n 1 "$SHA" 2>/dev/null | wc -w)
+              # A rebase merge puts every commit of the pull request on the
+              # branch, and merge_commit_sha is only the last of them:
+              # reverting it alone would roll back half of it. A squash merge's
+              # subject ends in "(#N)"; when it doesn't and the pull request
+              # had several commits, refuse and ask for the SHAs.
+              if [ "$PARENTS" -eq 2 ] && [ "$PR_COMMITS" -gt 1 ] && \
+                 ! git log -1 --format=%s "$SHA" | grep -q "(#$item)\$"; then
+                FAILED+=("#$item: looks rebase-merged ($PR_COMMITS commits); give the commit SHAs instead")
+                continue
+              fi
+              LABEL="#$item $(jq -r .title <<<"$PR_JSON")"
+            else
+              # A commit, by full or abbreviated SHA.
+              SHA=$(git rev-parse --verify --quiet "$item^{commit}") || {
+                # Only the branch is cloned: a commit of another branch (most
+                # often master's, where the backport has another SHA) is not
+                # here. Ask GitHub whether it exists at all.
+                if gh api "repos/$REPO/commits/$item" --silent >/dev/null 2>&1; then
+                  FAILED+=("$item: not on $BRANCH (if it was cherry-picked, give the SHA of the cherry-pick)")
+                else
+                  FAILED+=("$item: no such commit in $REPO")
+                fi
+                continue
+              }
+              LABEL="$(git log -1 --format='%h %s' "$SHA")"
+            fi
+
+            # Whatever it came from, the commit has to be in the branch's
+            # history: a change made on another branch and backported has a
+            # different SHA here.
+            if ! git merge-base --is-ancestor "$SHA" "origin/$BRANCH"; then
+              FAILED+=("$item: $(git rev-parse --short "$SHA") is not on $BRANCH (if it was cherry-picked, give the SHA of the cherry-pick)")
+              continue
+            fi
+            # The same change given twice (as a PR number and as its SHA, say)
+            # is reverted once.
+            if grep -q " $SHA " commits.txt; then
+              continue
+            fi
+            echo "$(git rev-list --count "$SHA") $SHA $LABEL" >> commits.txt
+          done
+
+          # Anything wrong: report all of it and stop. Nothing has been
+          # changed yet. The messages hold only the input words, SHAs and the
+          # branch name, so they are shown for a private repository too.
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            {
+              echo "## Nothing rolled back"
+              echo ""
+              printf -- '- %s\n' "${FAILED[@]}"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          # Newest first, so later changes come off before the ones under them.
+          sort -rn commits.txt -o commits.txt
+          # The labels hold titles and subjects: listed for a public
+          # repository only.
+          if [ "$PRIVATE" = "false" ]; then
+            cat commits.txt
+          else
+            echo "$(wc -l < commits.txt | tr -d ' ') change(s) to roll back (details not shown: private repository)"
+          fi
+
+      # Reverts the commits on a new branch. Everything stays in the runner
+      # until the push in "Open the pull request".
+      - name: Revert the changes
+        id: revert-commits
+        env:
+          BRANCH: ${{ inputs.branch }}
+          RUN_ID: ${{ github.run_id }}
+          JIRA_TICKET: ${{ inputs.jira_ticket }}
+          PRIVATE: ${{ steps.visibility.outputs.private }}
+        working-directory: target
+        run: |
+          # With a ticket, the branch is named the way Tyk names branches,
+          # ticket first: TT-12345-rollback-release-5.17.0. A second rollback
+          # under the same ticket gets the run id added rather than reusing,
+          # or colliding with, the first one's branch. Without a ticket:
+          # rollback/<branch>/run-<id>.
+          if [ -n "$JIRA_TICKET" ]; then
+            ROLLBACK_BRANCH="$JIRA_TICKET-rollback-$BRANCH"
+            if git ls-remote --exit-code --heads origin "$ROLLBACK_BRANCH" >/dev/null; then
+              ROLLBACK_BRANCH="$ROLLBACK_BRANCH-run-$RUN_ID"
+            fi
+          else
+            ROLLBACK_BRANCH="rollback/$BRANCH/run-$RUN_ID"
+          fi
+          git switch -c "$ROLLBACK_BRANCH"
+
+          # N of TOTAL is what a conflict on a private repository reports,
+          # instead of the change's title.
+          TOTAL=$(wc -l < commits.txt | tr -d ' ')
+          N=0
+          while read -r _ SHA LABEL; do
+            N=$((N + 1))
+            # A merge commit is reverted against its first parent: the branch
+            # it was merged into, which undoes everything the merge brought in.
+            MAINLINE=()
+            if [ "$(git rev-list --parents -n 1 "$SHA" | wc -w)" -gt 2 ]; then
+              MAINLINE=(-m 1)
+            fi
+            # git revert prints the subject and the paths it touches: only
+            # for a public repository.
+            if [ "$PRIVATE" = "false" ]; then
+              git revert --no-edit "${MAINLINE[@]}" "$SHA" && continue
+            else
+              git revert --no-edit "${MAINLINE[@]}" "$SHA" >/dev/null 2>&1 && continue
+            fi
+            # Only reached when a revert did not apply cleanly. Stop here:
+            # nothing has been pushed, and a partial rollback is never offered.
+            {
+              echo "## Rollback conflicts"
+              echo ""
+              if [ "$PRIVATE" = "false" ]; then
+                echo "Reverting \`$LABEL\` on \`$BRANCH\` does not apply cleanly:"
+                echo ""
+                echo '```'
+                git status --short --untracked-files=no
+                echo '```'
+              else
+                echo "Change $N of $TOTAL does not revert cleanly on \`$BRANCH\` (details not shown: private repository)."
+              fi
+              echo ""
+              echo "Nothing was pushed. Roll it back by hand, or roll back the changes that came after it too."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          done < commits.txt
+
+          # The token can't change workflow files (it has no workflows
+          # permission), so GitHub would refuse the push. Say so now, the same
+          # in a dry run, rather than fail at the push.
+          if ! git diff --quiet "origin/$BRANCH" HEAD -- .github/workflows; then
+            {
+              echo "## Rollback changes workflow files"
+              echo ""
+              echo "This rollback changes files under \`.github/workflows\` on \`$BRANCH\`, which this workflow's token is not allowed to push."
+              echo ""
+              echo "Nothing was pushed. Roll it back by hand."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "rollback_branch=$ROLLBACK_BRANCH" >> "$GITHUB_OUTPUT"
+
+      # Writes the title and description to files (title.txt, body.md) that
+      # the dry run shows and the real run opens the pull request with, so
+      # both use the very same text. Nothing is printed here.
+      - name: Write the pull request
+        env:
+          BRANCH: ${{ inputs.branch }}
+          JIRA_TICKET: ${{ inputs.jira_ticket }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        working-directory: target
+        run: |
+          # One change: its label is the title. Several: a count, so the
+          # title stays short; the description lists each one.
+          ITEMS=$(cut -d' ' -f3- commits.txt | paste -sd ',' - | sed 's/,/, /g')
+          if [ "$(wc -l < commits.txt)" -eq 1 ]; then
+            TITLE="Roll back $ITEMS"
+          else
+            TITLE="Roll back $(wc -l < commits.txt | tr -d ' ') changes on $BRANCH"
+          fi
+          # Ticket first, as Tyk pull request titles are.
+          if [ -n "$JIRA_TICKET" ]; then
+            TITLE="[$JIRA_TICKET] $TITLE"
+          fi
+          printf '%s\n' "$TITLE" > title.txt
+          # Not through env: GitHub prints a step's env in the public log.
+          REASON=$(jq -r '.inputs.reason // ""' "$GITHUB_EVENT_PATH")
+
+          # The description goes into the target repository's pull request
+          # only, which has that repository's own visibility.
+          {
+            echo "Rolls back on \`$BRANCH\`:"
+            echo ""
+            while read -r _ SHA LABEL; do
+              echo "- $LABEL ($SHA)"
+            done < commits.txt
+            echo ""
+            if [ -n "$REASON" ]; then
+              echo "**Why:** $REASON"
+              echo ""
+            fi
+            echo "Requested by @$ACTOR from $RUN_URL"
+          } > body.md
+
+      # Dry run only: the end of the run. Every check and revert above has
+      # passed; say what a real run would do, and push nothing.
+      - name: Show what a real run would open
+        if: ${{ inputs.dry_run }}
+        env:
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+          ROLLBACK_BRANCH: ${{ steps.revert-commits.outputs.rollback_branch }}
+          PRIVATE: ${{ steps.visibility.outputs.private }}
+        working-directory: target
+        run: |
+          TOTAL=$(wc -l < commits.txt | tr -d ' ')
+          {
+            echo "## Dry run: nothing pushed, no pull request opened"
+            echo ""
+            echo "$TOTAL change(s) found on \`$BRANCH\`; every one reverts cleanly. A real run would push"
+            echo "\`$ROLLBACK_BRANCH\` and open a pull request into \`$BRANCH\`."
+            echo ""
+            if [ "$PRIVATE" = "false" ]; then
+              # Public repository: the pull request as it would be opened, and
+              # the diff it would propose. The diff is capped (60 KB) so a
+              # large rollback can't exceed the summary's size limit.
+              echo "### $(cat title.txt)"
+              echo ""
+              cat body.md
+              echo ""
+              echo "<details><summary>The diff it would propose</summary>"
+              echo ""
+              echo '```diff'
+              git diff --stat "origin/$BRANCH...HEAD"
+              echo ""
+              git diff "origin/$BRANCH...HEAD" | head -c 60000
+              echo '```'
+              echo "</details>"
+            else
+              echo "Its title, description and diff are not shown: $REPO is private, and this"
+              echo "repository's run logs and summaries are public. A real run shows the pull request's URL."
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Real run only: the one step that changes anything in the target
+      # repository. It pushes the new branch (never the branch rolled back on)
+      # and opens the pull request into it.
+      - name: Open the pull request
+        id: pr
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: TykTechnologies/${{ inputs.repository }}
+          BRANCH: ${{ inputs.branch }}
+          ROLLBACK_BRANCH: ${{ steps.revert-commits.outputs.rollback_branch }}
+          PRIVATE: ${{ steps.visibility.outputs.private }}
+        working-directory: target
+        run: |
+          git push --quiet origin "$ROLLBACK_BRANCH"
+
+          PR_URL=$(gh pr create --repo "$REPO" --base "$BRANCH" --head "$ROLLBACK_BRANCH" \
+            --title "$(cat title.txt)" --body-file body.md)
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+          # The URL always; the description only for a public repository.
+          {
+            echo "## Rollback pull request opened"
+            echo ""
+            echo "$PR_URL"
+            if [ "$PRIVATE" = "false" ]; then
+              echo ""
+              cat body.md
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Posted whether the run passed or failed (always()), when asked for and
+      # not on a dry run. It holds only the inputs and the pull request's URL.
+      - name: Send Slack notification
+        if: ${{ always() && inputs.notify_slack && !inputs.dry_run }}
+        uses: slackapi/slack-github-action@6c661ce58804a1a20f6dc5fbee7f0381b469e001  # v1.25.0
+        with:
+          channel-id: '#team-ext-engineering-pr-notifications'
+          slack-message: |
+            *Roll back: ${{ steps.pr.outputs.pr_url && 'pull request opened' || 'failed' }}*
+
+            `${{ inputs.changes }}` from `${{ inputs.repository }}@${{ inputs.branch }}`
+            ${{ steps.pr.outputs.pr_url }}
+
+            Triggered by: ${{ github.actor }}
+            Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.UI_SLACK_AUTH_TOKEN }}
